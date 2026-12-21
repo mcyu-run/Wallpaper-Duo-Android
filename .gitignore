@@ -1,0 +1,34 @@
+**/build/
+.gradle/
+.idea/
+*.iml
+*.log
+*.bundle
+.kotlin/
+.externalNativeBuild/
+.cxx/
+local.properties
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+# Local signing, credentials and build output
+*.p12
+*.keystore
+*.jks
+*.pem
+*.key
+*.apk
+*.aab
+*.idsig
+local-password
+.env
+.env.*
+# Runtime imports and optional local presets
+*.mpkg
+*.pkg
+*.mp4
+*.webm
+*.zip
+project.json
+*.tex
