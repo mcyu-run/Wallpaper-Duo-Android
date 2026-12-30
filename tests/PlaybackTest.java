@@ -8,6 +8,7 @@ public class PlaybackTest {
   }
 
   public static void main(String[] args) {
+    memoryPressure();
     for (int states = 0; states < 8; states++) {
       check(
           Playback.allowed((states & 1) != 0, (states & 2) != 0, (states & 4) != 0)
@@ -45,5 +46,39 @@ public class PlaybackTest {
       throw new AssertionError("invalid input");
     } catch (IllegalArgumentException expected) {
     }
+  }
+
+  private static void memoryPressure() {
+    final long mb = 1024L * 1024;
+    Playback.Memory guard = new Playback.Memory();
+    guard.afterKill(0, -1);
+    guard.afterKill(0, 90_000);
+    check(!guard.holding, "ignore stale exits or clock changes");
+    guard.sample(0, 16_000 * mb, 750 * mb, 300 * mb, false);
+    check(guard.holding, "leave headroom for decoders");
+    guard.sample(1_000, 16_000 * mb, 2_000 * mb, 300 * mb, false);
+    guard.sample(14_000, 16_000 * mb, 900 * mb, 300 * mb, false);
+    guard.sample(17_000, 16_000 * mb, 2_000 * mb, 300 * mb, false);
+    check(guard.holding, "bouncing memory resets stable window");
+    guard.sample(32_000, 16_000 * mb, 2_000 * mb, 300 * mb, false);
+    check(!guard.holding, "stable memory resumes playback");
+    guard.afterKill(33_000, 5_000);
+    guard.sample(33_000, 2_048 * mb, 800 * mb, 150 * mb, false);
+    guard.sample(49_000, 2_048 * mb, 800 * mb, 150 * mb, false);
+    check(guard.holding, "avoid decoder restart after low-memory exit");
+    guard.stopSampling();
+    guard.sample(70_000, 2_048 * mb, 800 * mb, 150 * mb, false);
+    check(guard.holding, "screen off is not evidence of recovery");
+    guard.sample(85_000, 2_048 * mb, 800 * mb, 150 * mb, false);
+    check(!guard.holding, "recover on a smaller device");
+    guard.sample(86_000, 2_048 * mb, 800 * mb, 150 * mb, true);
+    check(guard.holding, "always respect Android low memory");
+    Playback.Memory churn = new Playback.Memory();
+    for (int i = 0; i < 6; i++) churn.appeared(i * 3000L);
+    check(!churn.holding, "ordinary home screen visits");
+    churn.appeared(15_180);
+    churn.appeared(15_380);
+    churn.appeared(15_550);
+    check(churn.holding, "repeated launcher restarts stop decoder churn");
   }
 }

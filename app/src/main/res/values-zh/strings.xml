@@ -249,4 +249,5 @@
     <string name="lib_we_file">Wallpaper Engine · 文件导入</string>
     <string name="lib_currentcopy">使用副本</string>
     <string name="duplicate_import">「我的壁纸」里已有这张壁纸，已选用「%1$s」。</string>
+    <string name="memory_hold">内存紧张，已暂停播放。内存恢复后会自动继续。</string>
 </resources>

@@ -22,6 +22,12 @@ Use a device or emulator in both landscape and portrait orientations. Use a dual
 - Check all three render limits with a moving scene. Set the idle timer to 15 seconds and check for 10 FPS on the wallpaper surface. Return home or send a launcher touch to restore the rate. Disable the timer and repeat.
 - Cover one display with an opaque app and check that its wallpaper surface stops submitting frames while the other continues. Cover both and check that the player is released. Repeat with a screen off and no foreground preview.
 
+## Low memory
+
+- On an Android 13 test device, play a linked video, cover the top display and leave the bottom desktop visible. Run `adb shell am send-trim-memory dev.thor.duo RUNNING_CRITICAL`. Check the last frame stays visible, touching the launcher does not restart playback, and the wallpaper resumes after memory has remained healthy for at least 15 seconds. Check `adb logcat -s Duo` for both transitions.
+- Repeat with independent videos. Turn the display off and on during the pause. Check for a small cached crop on the recreated surface, then full playback. Change the crop and save. Confirm a subsequent restart never shows the old crop. A missing cache can show Aurora briefly.
+- A trim callback tests resource release. For an actual low-memory exit, also check `adb shell dumpsys activity exit-info dev.thor.duo` and `adb shell dumpsys wallpaper` to distinguish service restart from system wallpaper replacement.
+
 ## Rotation checks
 
 - On a phone, leave landscape at 100% and set portrait to 150% using the button under the preview. Save in portrait simulation. The landscape home screen should remain at 100%. Rotate twice and restart to check that each crop returns.
@@ -54,4 +60,5 @@ Use a device or emulator in both landscape and portrait orientations. Use a dual
 3. 切换语言后查看帮助、素材库和预览状态。重新启动应用，确认语言选择仍生效，桌面配置没有被草稿覆盖。
 4. 在双屏设备上用同一视频检查两屏联动、屏间距和预览退出。再用两张不同图片检查独立设置，确保两屏启动器均显示系统壁纸。
 5. 在竖屏手机上以自动识别模式启动，确认只有一块预览且不显示屏间距。调整取景，检查全屏预览和系统桌面。
-6. 在自动识别模式下接入和断开副屏，检查布局切换、主屏素材和取景。强制单屏后接入外屏，应保持单屏取景。
+6. 上屏用其他应用遮住壁纸，下屏留在桌面。按上面的命令模拟严重内存压力，检查下屏保持画面、触摸不会提前恢复，内存稳定后自动继续。分别验证双屏联动、独立播放和暂停期间息屏再点亮。若系统已改用内置壁纸，记录退出原因和壁纸服务状态。
+7. 在自动识别模式下接入和断开副屏，检查布局切换、主屏素材和取景。强制单屏后接入外屏，应保持单屏取景。

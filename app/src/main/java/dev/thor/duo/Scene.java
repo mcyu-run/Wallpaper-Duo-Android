@@ -117,6 +117,7 @@ final class Scene {
   SurfaceTexture frames;
   volatile boolean ready;
   boolean receivedFrame, latchedFrame;
+  boolean memoryFailure;
   int external;
   long lastTex = -1;
   final float[] transform = new float[16];
@@ -172,6 +173,7 @@ final class Scene {
         valid = true;
       }
     } catch (Exception | OutOfMemoryError ex) {
+      memoryFailure = ex instanceof OutOfMemoryError;
       report = () -> AppLanguage.message(R.string.load_failed, ex.getMessage());
       Log.e("Duo", "scene", ex);
       idle = true;
@@ -207,8 +209,11 @@ final class Scene {
     video.setLooping(true);
     video.setVolume(0, 0);
     Surface s = new Surface(frames);
-    video.setSurface(s);
-    s.release();
+    try {
+      video.setSurface(s);
+    } finally {
+      s.release();
+    }
     video.setOnPreparedListener(
         mp -> {
           if (video != mp) return;
@@ -222,15 +227,24 @@ final class Scene {
                       + (int) height
                       + " · "
                       + AppLanguage.message(proxy ? R.string.copy_status : R.string.mp4_status);
-          mp.start();
-          ready = true;
+          try {
+            mp.start();
+            ready = true;
+          } catch (IllegalStateException failure) {
+            valid = false;
+            report = () -> AppLanguage.message(R.string.playback_failed, -1);
+            release();
+          }
           Hub.instance.wake();
         });
     video.setOnErrorListener(
         (mp, a, b) -> {
+          if (video != mp) return true;
           valid = false;
           ready = false;
           report = () -> AppLanguage.message(R.string.playback_failed, a);
+          release();
+          if (a == MediaPlayer.MEDIA_ERROR_SERVER_DIED) Hub.instance.memory.protect();
           Hub.instance.wake();
           return true;
         });
@@ -238,16 +252,29 @@ final class Scene {
   }
 
   void release() {
+    release(true);
+  }
+
+  void release(boolean current) {
     if (video != null) {
-      video.release();
+      MediaPlayer player = video;
       video = null;
+      player.release();
     }
     if (frames != null) {
       frames.release();
       frames = null;
     }
-    for (int id : tex) glDeleteTextures(1, new int[] {id}, 0);
+    if (current) {
+      int[] texture = new int[1];
+      for (int id : tex) {
+        texture[0] = id;
+        glDeleteTextures(1, texture, 0);
+      }
+    }
     tex.clear();
+    bitmaps.clear();
+    layers.clear();
   }
 
   Img load(Pack p, String name) throws Exception {
@@ -267,8 +294,8 @@ final class Scene {
     }
     int cost =
         t.etc2 == null ? t.bitmap.getWidth() * t.bitmap.getHeight() : (t.etc2.remaining() + 3) / 4;
-    if (cost > budget) throw new IOException(AppLanguage.message(R.string.texture_limit));
     try {
+      if (cost > budget) throw new IOException(AppLanguage.message(R.string.texture_limit));
       img.tex = Gl.newTex(GL_TEXTURE_2D, false);
       tex.add(img.tex);
       if (t.etc2 != null) {
@@ -287,6 +314,7 @@ final class Scene {
             t.etc2);
       } else GLUtils.texImage2D(GL_TEXTURE_2D, 0, t.bitmap, 0);
       int err = glGetError();
+      if (err == GL_OUT_OF_MEMORY) throw new OutOfMemoryError("Texture upload");
       if (err != GL_NO_ERROR)
         throw new IOException(
             AppLanguage.message(R.string.upload_failed, Integer.toHexString(err)));

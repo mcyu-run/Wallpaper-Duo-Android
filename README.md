@@ -71,6 +71,7 @@ Open **Playback**, choose a preset and an idle timeout, tap **Done**, then tap *
 | Power saver | 15 FPS | Drop to 10 FPS after 30 seconds |
 
 - **Per-screen pause** stops drawing on a display when Android reports its wallpaper hidden or the display turns off. The other screen keeps playing. Duo releases the player when no visible wallpaper or preview needs it.
+- **Low memory** pauses playback and releases players and textures while keeping the last frame on screen when possible. Playback resumes after at least 15 seconds of stable memory. Duo keeps a small wallpaper image for each display in its private cache for use when Android recreates a surface. If Android switches to the default wallpaper, tap **Set live wallpaper** and confirm again.
 - **Idle timing** can be set to 15 or 30 seconds, 1, 2, 5 or 10 minutes, or disabled. Returning home or receiving a touch restores the normal rate. Some launchers omit touch events. Transparent windows can leave the wallpaper visible. The limit applies to rendering, and video decoding may continue at the source rate.
 - **Create smaller copy** saves a separate silent MP4 with a long edge of 640, 960, 1280 or 1920 pixels, subject to device codec support. Tap **Use copy** to switch. You can switch back to the original, save and delete the smaller file.
 - **Freeze → Save** keeps a still with both crops. Linked screens share a single frame. In Separate mode you can freeze one display. Tap **Resume** and save to play again.

@@ -249,4 +249,5 @@
     <string name="lib_we_file">Wallpaper Engine · File</string>
     <string name="lib_currentcopy">Using copy</string>
     <string name="duplicate_import">Already in My wallpapers. Selected %1$s.</string>
+    <string name="memory_hold">Low memory. Playback will resume automatically.</string>
 </resources>

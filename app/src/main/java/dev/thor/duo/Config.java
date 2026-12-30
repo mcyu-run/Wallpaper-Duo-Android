@@ -15,6 +15,7 @@ import java.util.Set;
  */
 final class Config {
   boolean linked = true, motion = true;
+  long revision;
   int fps = 30, idleSeconds = 60;
   String[] still = {"", "", ""};
   boolean[] lite = new boolean[3];
@@ -96,6 +97,7 @@ final class Config {
   Config copy() {
     Config v = new Config();
     v.hidden.addAll(hidden);
+    v.revision = revision;
     v.linked = linked;
     v.motion = motion;
     v.fps = fps;
@@ -114,6 +116,7 @@ final class Config {
   static Config read() {
     Config v = new Config();
     if (!prefs.contains("layout2")) return v;
+    v.revision = prefs.getLong("revision", 0);
     v.hidden.addAll(prefs.getStringSet("hiddenLayers", Collections.emptySet()));
     v.linked = prefs.getBoolean("link", true);
     v.motion = prefs.getBoolean("motion", true);
@@ -147,9 +150,11 @@ final class Config {
   }
 
   void save() {
+    revision = System.currentTimeMillis();
     SharedPreferences.Editor e =
         prefs
             .edit()
+            .putLong("revision", revision)
             .putBoolean("layout2", true)
             .putBoolean("orientationCrops", true)
             .putStringSet("hiddenLayers", new HashSet<>(hidden))

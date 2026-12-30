@@ -20,7 +20,11 @@ final class Hub {
     final boolean lower, preview;
     int displayId;
     boolean visible = true, picker, dirty = true;
-    long nextDue;
+    long nextDue, retryAt;
+    int failures;
+    Surface window;
+    boolean ownsWindow, presented;
+    Standby standby;
     EGLSurface surface;
     int width, height;
     volatile float spanX = .32f, spanY = .5f;
@@ -38,6 +42,7 @@ final class Hub {
   static final Hub instance = new Hub();
   final HandlerThread thread = new HandlerThread("DuoGL");
   final Handler h;
+  final MemoryWatch memory;
   final Set<Panel> panels = new LinkedHashSet<>();
   final Map<String, Gl> programs = new HashMap<>();
   final Map<String, Scene> scenes = new HashMap<>();
@@ -65,6 +70,7 @@ final class Hub {
   Hub() {
     thread.start();
     h = new Handler(thread.getLooper());
+    memory = new MemoryWatch(this, app);
   }
 
   Gl program(String name) throws Exception {
@@ -77,10 +83,11 @@ final class Hub {
   }
 
   void initGL() {
-    if (display != null && context != null && context != EGL_NO_CONTEXT) return;
+    if (context != null) return;
     display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     int[] n = new int[2];
-    eglInitialize(display, n, 0, n, 1);
+    if (display == EGL_NO_DISPLAY || !eglInitialize(display, n, 0, n, 1))
+      throw new IllegalStateException("EGL display " + eglGetError());
     int[] attr = {
       EGL_RENDERABLE_TYPE,
       0x40,
@@ -107,10 +114,12 @@ final class Hub {
             EGL_NO_CONTEXT,
             new int[] {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE},
             0);
+    if (context == null || context == EGL_NO_CONTEXT)
+      throw new IllegalStateException("EGL context " + eglGetError());
     off =
         eglCreatePbufferSurface(
             display, config, new int[] {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE}, 0);
-    if (!eglMakeCurrent(display, off, off, context))
+    if (off == null || off == EGL_NO_SURFACE || !eglMakeCurrent(display, off, off, context))
       throw new IllegalStateException("EGL " + eglGetError());
     Log.i("Duo", "GPU " + glGetString(GL_RENDERER));
   }
@@ -131,25 +140,14 @@ final class Hub {
   void attach(Panel p, Surface s, boolean release) {
     h.post(
         () -> {
-          try {
-            initGL();
-            unlink(p);
-            if (!s.isValid()) return;
-            p.surface = eglCreateWindowSurface(display, config, s, new int[] {EGL_NONE}, 0);
-            if (p.surface == null || p.surface == EGL_NO_SURFACE) {
-              p.surface = null;
-              throw new IllegalStateException(
-                  AppLanguage.message(R.string.surface_error, eglGetError()));
-            }
-            panels.add(p);
-            p.last = "";
-            wake();
-          } catch (Exception e) {
-            Log.e("Duo", "attach", e);
-            if (p.cb != null) p.cb.report("", e.toString(), false, new Scene.Entry[0], 0, 0);
-          } finally {
-            if (release) s.release();
-          }
+          unlink(p);
+          p.window = s;
+          p.ownsWindow = release;
+          p.presented = false;
+          p.failures = 0;
+          p.retryAt = 0;
+          panels.add(p);
+          wake();
         });
   }
 
@@ -158,17 +156,27 @@ final class Hub {
         () -> {
           if (v && !p.visible && !p.preview && !p.picker) lastInput = SystemClock.uptimeMillis();
           p.visible = v;
+          if (!v) p.lastStatus = null;
           wake();
         });
   }
 
-  void unlink(Panel p) {
-    panels.remove(p);
+  private void dropSurface(Panel p) {
     if (p.surface != null) {
       eglMakeCurrent(display, off, off, context);
       eglDestroySurface(display, p.surface);
       p.surface = null;
+      p.presented = false;
     }
+  }
+
+  void unlink(Panel p) {
+    panels.remove(p);
+    dropSurface(p);
+    if (p.window != null && p.ownsWindow) p.window.release();
+    p.window = null;
+    p.lastStatus = null;
+    p.standby = null;
   }
 
   void detach(Panel p, Runnable r) {
@@ -195,20 +203,36 @@ final class Hub {
     return d != null && p.displayId == d.id;
   }
 
-  void frame() {
-    Screens.Snapshot displays = Screens.current;
-    long start = SystemClock.uptimeMillis();
-    tick++;
-    long nextFrame = Long.MAX_VALUE;
-    if (active == null) active = Config.read();
+  private void resetGL() {
+    // A lost context invalidates all GL names, including other panels' programs.
+    for (Scene scene : scenes.values()) scene.release(false);
+    scenes.clear();
+    programs.clear();
+    for (Panel panel : panels) {
+      dropSurface(panel);
+      panel.dirty = true;
+      panel.lastStatus = null;
+    }
+    if (display != null && display != EGL_NO_DISPLAY) {
+      eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+      if (off != null && off != EGL_NO_SURFACE) eglDestroySurface(display, off);
+      if (context != null && context != EGL_NO_CONTEXT) eglDestroyContext(display, context);
+      eglTerminate(display);
+    }
+    display = null;
+    context = null;
+    off = null;
+  }
+
+  private void prepareScenes(Screens.Snapshot displays) {
     Set<String> used = new HashSet<>();
-    for (Panel p : panels)
-      if (p.visible) {
+    for (Panel p : panels) {
+      if (memory.holding() && p.lastStatus != HOLD) p.lastStatus = null;
+      if (p.visible && !memory.holding()) {
         Config cfg = p.preview && draft != null ? draft : active;
         used.add(cfg.key(cfg.slot(second(p, cfg, displays))));
       }
-    if (display == null) return;
-    if (!eglMakeCurrent(display, off, off, context)) return;
+    }
     Iterator<Map.Entry<String, Scene>> it = scenes.entrySet().iterator();
     while (it.hasNext()) {
       Map.Entry<String, Scene> e = it.next();
@@ -217,85 +241,217 @@ final class Hub {
         it.remove();
       }
     }
-    for (String id : used) if (!scenes.containsKey(id)) scenes.put(id, new Scene(id));
+    for (String id : used) {
+      if (scenes.containsKey(id)) continue;
+      Scene scene = new Scene(id);
+      if (scene.memoryFailure) {
+        memory.protect();
+        return;
+      }
+      scenes.put(id, scene);
+    }
+  }
+
+  private boolean bind(Panel p) {
+    if (p.window == null || !p.window.isValid()) return false;
+    if (p.surface == null) {
+      p.surface = eglCreateWindowSurface(display, config, p.window, new int[] {EGL_NONE}, 0);
+      if (p.surface == null || p.surface == EGL_NO_SURFACE) {
+        p.surface = null;
+        throw new IllegalStateException("EGL window " + eglGetError());
+      }
+    }
+    if (!eglMakeCurrent(display, p.surface, p.surface, context))
+      throw new IllegalStateException("EGL current " + eglGetError());
+    int[] wh = new int[2];
+    if (!eglQuerySurface(display, p.surface, EGL_WIDTH, wh, 0)
+        || !eglQuerySurface(display, p.surface, EGL_HEIGHT, wh, 1)
+        || wh[0] < 1
+        || wh[1] < 1) throw new IllegalStateException("EGL dimensions " + eglGetError());
+    if (p.width != wh[0] || p.height != wh[1]) {
+      p.width = wh[0];
+      p.height = wh[1];
+      p.presented = false;
+      p.standby = null;
+      Log.i(
+          "Duo",
+          (p.preview ? "preview " : "wallpaper ")
+              + (p.lower ? "bottom " : "top ")
+              + p.width
+              + "x"
+              + p.height);
+    }
+    return true;
+  }
+
+  private void draw(
+      Panel p,
+      Scene sc,
+      Config cfg,
+      boolean second,
+      PanelLayout layout,
+      boolean paired,
+      String id,
+      float time)
+      throws Exception {
+    if (!bind(p)) return;
+    int w = p.width, height = p.height;
+    boolean live = !p.preview && !p.picker;
+    if (live
+        && (p.standby == null
+            || p.standby.revision != cfg.revision
+            || !p.standby.source.equals(id))) {
+      p.standby = new Standby(p.lower, w, height, cfg.revision, id);
+    }
+
+    // Never swap the clear colour while MediaPlayer is still preparing.
+    // The compositor keeps the last good buffer even after we free the decoder.
+    boolean waiting =
+        sc == null || !sc.valid || (sc.video != null && (!sc.ready || !sc.receivedFrame));
+    if (waiting) {
+      if (!p.presented) {
+        glViewport(0, 0, w, height);
+        Standby.draw(this, p.standby);
+        present(p);
+      }
+      if (p.cb != null && sc == null && (!id.equals(p.last) || p.lastStatus != HOLD)) {
+        p.last = id;
+        p.lastStatus = HOLD;
+        p.cb.report(id, HOLD.text(), false, new Scene.Entry[0], 0, 0);
+      }
+      if (sc == null || sc.valid) return;
+    } else {
+      int vw = w, vh = height;
+      if (!p.preview) layout = layout.forSurface(second, w, height);
+      else if (p.cb == null) {
+        PanelLayout.Panel screen = layout.panel(second);
+        float scale = Math.min(w / (float) screen.width, height / (float) screen.height);
+        vw = Math.max(1, Math.round(scale * screen.width));
+        vh = Math.max(1, Math.round(scale * screen.height));
+      }
+      glViewport((w - vw) / 2, (height - vh) / 2, vw, vh);
+      sc.render(cfg, second, layout, paired, vw, vh, time, this);
+      p.spanX = sc.viewX;
+      p.spanY = sc.viewY;
+      present(p);
+      if (live && !p.standby.requested) p.standby.remember(p, this);
+    }
+    if (p.cb != null && (!p.last.equals(id) || p.lastStatus != sc.report)) {
+      p.last = id;
+      p.lastStatus = sc.report;
+      p.cb.report(id, sc.report.text(), sc.valid, sc.entries(), sc.width, sc.height);
+    }
+  }
+
+  private static final Scene.Status HOLD = () -> AppLanguage.message(R.string.memory_hold);
+
+  private void present(Panel p) {
+    if (!eglSwapBuffers(display, p.surface))
+      throw new IllegalStateException("EGL swap " + eglGetError());
+    p.presented = true;
+  }
+
+  void frame() {
+    try {
+      renderVisible();
+    } catch (RuntimeException | OutOfMemoryError failure) {
+      Log.w("Duo", "Recovering renderer", failure);
+      if (failure instanceof OutOfMemoryError) memory.protect();
+      resetGL();
+      h.removeCallbacks(loop);
+      h.postDelayed(loop, 2000);
+    }
+  }
+
+  private final Runnable releaseIdleGL = this::resetGL;
+
+  private void renderVisible() {
+    boolean any = false;
+    boolean desktop = false;
+    for (Panel p : panels) {
+      if (!p.visible) continue;
+      any = true;
+      if (!p.preview && !p.picker) desktop = true;
+    }
+    memory.visible(any, desktop);
+    if (!any && context == null) return;
+    if (any) h.removeCallbacks(releaseIdleGL);
+    initGL();
+    if (!eglMakeCurrent(display, off, off, context))
+      throw new IllegalStateException("EGL offscreen " + eglGetError());
+    Screens.Snapshot displays = Screens.current;
+    if (active == null) active = Config.read();
+    prepareScenes(displays);
+    if (!any) {
+      // Scenes are gone. Keep only the context briefly across surface replacement.
+      if (!h.hasCallbacks(releaseIdleGL)) h.postDelayed(releaseIdleGL, 3000);
+      return;
+    }
+
+    long start = SystemClock.uptimeMillis();
+    tick++;
+    long nextFrame = Long.MAX_VALUE;
     frameMs = SystemClock.elapsedRealtime();
     float time = (frameMs % 16000) * .00039269908f;
     PanelLayout live = displays.resolve(active);
     PanelLayout editing = draft == null ? live : displays.preview(draft);
     for (Panel p : panels) {
-      if (!p.visible || p.surface == null) continue;
+      if (!p.visible) {
+        if (memory.holding()) dropSurface(p);
+        continue;
+      }
+      if (p.retryAt > start) {
+        nextFrame = Math.min(nextFrame, p.retryAt);
+        continue;
+      }
       Config cfg = p.preview && draft != null ? draft : active;
       boolean second = second(p, cfg, displays);
       String id = cfg.key(cfg.slot(second));
-      Scene sc = scenes.get(id);
-      if (sc == null) continue;
+      Scene sc = memory.holding() ? null : scenes.get(id);
+      boolean animated = sc != null && sc.animates(cfg) && (sc.video == null || sc.receivedFrame);
       int rate =
           Playback.rate(
-              cfg.fps, cfg.idleSeconds, start - lastInput, p.preview || p.picker, sc.animates(cfg));
+              cfg.fps, cfg.idleSeconds, start - lastInput, p.preview || p.picker, animated);
       if (!p.dirty && (rate == 0 || p.nextDue > start)) {
         if (rate > 0) nextFrame = Math.min(nextFrame, p.nextDue);
         continue;
       }
-      p.nextDue = start + Math.round(1000f / Math.max(1, rate));
-      if (rate > 0) nextFrame = Math.min(nextFrame, p.nextDue);
       try {
-        if (!eglMakeCurrent(display, p.surface, p.surface, context)) continue;
-        int[] wh = new int[2];
-        eglQuerySurface(display, p.surface, EGL_WIDTH, wh, 0);
-        eglQuerySurface(display, p.surface, EGL_HEIGHT, wh, 1);
-        int w = wh[0], h = wh[1];
-        if (w < 1 || h < 1) continue;
-        if (p.width != w || p.height != h) {
-          p.width = w;
-          p.height = h;
-          Log.i(
-              "Duo",
-              (p.preview ? "preview " : "wallpaper ")
-                  + (p.lower ? "bottom " : "top ")
-                  + w
-                  + "x"
-                  + h);
-        }
-        PanelLayout layout = p.preview ? editing : live.forSurface(second, w, h);
-        int vw = w, vh = h;
-        if (p.preview && p.cb == null) {
-          // Full-screen previews may simulate an orientation that differs from
-          // the device. Show the complete crop with unobtrusive letterboxing.
-          PanelLayout.Panel screen = layout.panel(second);
-          float scale = Math.min(w / (float) screen.width, h / (float) screen.height);
-          vw = Math.max(1, Math.round(scale * screen.width));
-          vh = Math.max(1, Math.round(scale * screen.height));
-        }
-        glViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
-        boolean paired = displays.dual(cfg, p.preview);
-        sc.render(cfg, second, layout, paired, vw, vh, time, this);
-        p.spanX = sc.viewX;
-        p.spanY = sc.viewY;
-        if (!eglSwapBuffers(display, p.surface))
-          throw new IllegalStateException("EGL swap " + eglGetError());
+        draw(
+            p,
+            sc,
+            cfg,
+            second,
+            p.preview ? editing : live,
+            displays.dual(cfg, p.preview),
+            id,
+            time);
         p.dirty = false;
-        if (p.cb != null
-            && (sc.video == null || sc.latchedFrame || !sc.valid)
-            && (!p.last.equals(id) || p.lastStatus != sc.report)) {
-          p.last = id;
-          p.lastStatus = sc.report;
-          p.cb.report(id, sc.report.text(), sc.valid, sc.entries(), sc.width, sc.height);
+        p.failures = 0;
+        if (rate > 0) {
+          p.nextDue = start + Math.round(1000f / rate);
+          nextFrame = Math.min(nextFrame, p.nextDue);
         }
-      } catch (Exception e) {
-        Log.e("Duo", "draw", e);
-        p.visible = false;
-        wake();
-        if (p.cb != null)
+      } catch (Exception failure) {
+        // Retry this panel only. A lost context will also fail the offscreen bind.
+        if (p.failures == 0) Log.w("Duo", "Display " + p.displayId + " draw failed", failure);
+        dropSurface(p);
+        p.dirty = true;
+        p.retryAt = start + (500L << Math.min(4, p.failures++));
+        nextFrame = Math.min(nextFrame, p.retryAt);
+        if (p.cb != null && p.failures == 1) {
+          p.lastStatus = null;
           p.cb.report(
               id,
-              AppLanguage.message(R.string.render_error, e.getMessage()),
+              AppLanguage.message(R.string.render_error, failure.getMessage()),
               false,
               new Scene.Entry[0],
               0,
               0);
+        }
       }
     }
-    if (nextFrame != Long.MAX_VALUE)
+    if (nextFrame != Long.MAX_VALUE && !h.hasCallbacks(loop))
       h.postAtTime(loop, Math.max(nextFrame, SystemClock.uptimeMillis() + 1));
   }
 }

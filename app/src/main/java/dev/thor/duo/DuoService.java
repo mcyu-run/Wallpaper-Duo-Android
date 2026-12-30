@@ -20,7 +20,9 @@ public class DuoService extends WallpaperService {
     @Override
     public void onCreate(SurfaceHolder h) {
       super.onCreate(h);
-      int id = getDisplayContext().getDisplay().getDisplayId();
+      Display display = getDisplayContext().getDisplay();
+      if (display == null) return;
+      int id = display.getDisplayId();
       panel = new Hub.Panel(id != Display.DEFAULT_DISPLAY, false, null);
       panel.displayId = id;
       panel.visible = false;
@@ -67,6 +69,7 @@ public class DuoService extends WallpaperService {
     @Override
     public void onSurfaceCreated(SurfaceHolder h) {
       super.onSurfaceCreated(h);
+      if (panel == null) return;
       attached = true;
       Hub.instance.attach(panel, h.getSurface(), false);
       refresh(true);
@@ -115,7 +118,8 @@ public class DuoService extends WallpaperService {
 
     @Override
     public void onDestroy() {
-      displays.unregisterDisplayListener(this);
+      rendering = false;
+      if (displays != null) displays.unregisterDisplayListener(this);
       if (panel != null) Hub.instance.detach(panel, null);
       panel = null;
       super.onDestroy();
